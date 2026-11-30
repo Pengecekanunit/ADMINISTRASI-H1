@@ -90,11 +90,11 @@ async function run(fn, arg) {
 }
 const say = (id, t, c) => { $(id).textContent = t; $(id).className = 'msg ' + (c || ''); };
 const esc = s => { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; };
-let CAB = [], DATA = [];
+let CAB = [], DATA = [], BATAS = '';
 function cocok(induk, kode) {
   induk = induk.toUpperCase(); kode = kode.toUpperCase();
   if (kode === induk) return true;
-  const b = induk.replace(/^0+/, '');
+  const b = induk.replace(/^0/, '');
   return !!b && (kode === b || (kode.indexOf(b) === 0 && /^[A-Z]+$/.test(kode.slice(b.length))));
 }
 
@@ -102,10 +102,10 @@ function cocok(induk, kode) {
 async function loadInfo() {
   try {
     const i = await run('getInfo');
-    CAB = i.cabang; DATA = i.kodeData;
+    CAB = i.cabang; DATA = i.kodeData; BATAS = i.batas;
     $('login').hidden = true; $('app').hidden = false;
     $('stat').textContent = i.total
-      ? `${i.total.toLocaleString('id-ID')} baris tersimpan · data dari ${i.min} sampai ${i.max}`
+      ? `${i.total.toLocaleString('id-ID')} baris tersimpan · data dari ${i.min} sampai ${i.max} · data sebelum ${BATAS} dihapus otomatis`
       : 'Belum ada data tersimpan.';
     const subOf = c => DATA.filter(k => k !== c.kode && cocok(c.kode, k));
     const lain = DATA.filter(k => !CAB.some(c => cocok(c.kode, k)));
@@ -156,16 +156,17 @@ $('btnUp').onclick = async () => {
     const rows = aoa.slice(1).filter(r => String(r[1]).trim()).map(r => {
       r = r.slice(0, header.length); r[0] = toIso(r[0]); return r; });
     if (!rows.length) throw new Error('File tidak berisi data.');
-    const tot = { added: 0, dup: 0, unk: 0 }, size = 300;
+    const tot = { added: 0, dup: 0, unk: 0, old: 0 }, size = 1000;
     $('prog').hidden = false; $('prog').max = rows.length; $('prog').value = 0;
     for (let i = 0; i < rows.length; i += size) {
       const r = await run('uploadChunk', { header, rows: rows.slice(i, i + size) });
-      tot.added += r.added; tot.dup += r.dup; tot.unk += r.unk;
+      tot.added += r.added; tot.dup += r.dup; tot.unk += r.unk; tot.old += r.old;
       $('prog').value = Math.min(i + size, rows.length);
       say('msgUp', `Menyimpan… ${Math.min(i + size, rows.length)} / ${rows.length}`);
     }
     await run('logUpload', { fileName: f.name, ...tot });
     say('msgUp', `Selesai. ${tot.added} baris baru disimpan, ${tot.dup} duplikat dilewati.` +
+      (tot.old ? `\n${tot.old} baris dilewati karena tanggalnya sebelum ${BATAS} (di luar masa simpan).` : '') +
       (tot.unk ? `\n${tot.unk} baris punya kode cabang yang belum ada di sheet "Cabang".` : ''), 'ok');
     $('file').value = ''; await loadInfo();
   } catch (e) { say('msgUp', e.message, 'err'); }
@@ -179,7 +180,14 @@ $('btnDl').onclick = async () => {
   const sel = selectedCodes();
   $('btnDl').disabled = true; say('msgDl', 'Menyiapkan data…');
   try {
-    const res = await run('getData', { kodes: sel, from, to });
+    let start = 2, header = [], rows = [];
+    while (start) {
+      const r = await run('getDataBlok', { kodes: sel, from, to, start, size: 5000 });
+      header = r.header; for (const x of r.rows) rows.push(x);
+      start = r.next;
+      say('msgDl', `Mengambil data… ${(start || r.last).toLocaleString('id-ID')} / ${r.last.toLocaleString('id-ID')} baris dipindai, ${rows.length.toLocaleString('id-ID')} cocok`);
+    }
+    const res = { header, rows };
     if (!res.rows.length) throw new Error('Tidak ada data untuk cabang dan tanggal yang dipilih.');
     const base = Date.UTC(1899, 11, 30);
     const aoa = [res.header].concat(res.rows.map(r => {

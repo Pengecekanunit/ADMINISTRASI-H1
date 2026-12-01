@@ -53,6 +53,11 @@
     <input type="file" id="file" accept=".xlsx,.xls">
     <progress id="prog" value="0" max="1" hidden></progress>
     <div style="margin-top:12px"><button id="btnUp">Unggah dan simpan</button></div>
+    <div id="ask" hidden style="margin-top:12px;padding:12px;border:1px solid var(--danger);border-radius:6px">
+      <div id="askText" class="msg" style="margin:0 0 10px"></div>
+      <button id="askYes">Lanjutkan</button>
+      <button id="askNo" style="background:transparent;color:var(--text);border-color:var(--line)">Batal</button>
+    </div>
     <div class="msg" id="msgUp" role="status"></div>
   </section>
 
@@ -66,7 +71,13 @@
       </div>
       <div><label for="from">Dari tanggal</label><input type="date" id="from"></div>
       <div><label for="to">Sampai tanggal</label><input type="date" id="to"></div>
-      <div class="full"><button id="btnDl">Unduh Excel</button></div>
+      <div class="full">
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <button id="btnTAC">Unduh Excel TAC</button>
+          <button id="btnTAX">Unduh Excel TAX</button>
+        </div>
+        <p class="stat" style="margin:8px 0 0">TAC: hanya penjualan leasing (tidak termasuk tunai). TAX: semua data cabang yang dipilih.</p>
+      </div>
     </div>
     <div class="msg" id="msgDl" role="status"></div>
   </section>
@@ -90,6 +101,13 @@ async function run(fn, arg) {
 }
 const say = (id, t, c) => { $(id).textContent = t; $(id).className = 'msg ' + (c || ''); };
 const esc = s => { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; };
+function tanya(teks) {
+  return new Promise(ok => {
+    $('askText').textContent = teks; $('ask').hidden = false;
+    $('askYes').onclick = () => { $('ask').hidden = true; ok(true); };
+    $('askNo').onclick = () => { $('ask').hidden = true; ok(false); };
+  });
+}
 let CAB = [], DATA = [], BATAS = '';
 function cocok(induk, kode) {
   induk = induk.toUpperCase(); kode = kode.toUpperCase();
@@ -155,15 +173,28 @@ $('btnUp').onclick = async () => {
       throw new Error('Format tidak sesuai. Kolom pertama harus "Tanggal", kedua "Journal No", dan harus ada kolom "No DO".');
     const iDO = header.indexOf('No DO');
     const key = r => String(r[iDO]).trim() || String(r[1]).trim();
-    const peta = new Map(); let total = 0;
+    const peta = new Map(), ganda = new Map(); let total = 0;
     aoa.slice(1).filter(r => key(r)).forEach(r => {
       r = r.slice(0, header.length); r[0] = toIso(r[0]); total++;
-      peta.set(key(r), r);                       // No DO sama dalam satu file: yang terakhir dipakai
+      const k = key(r);
+      if (peta.has(k)) {
+        const g = ganda.get(k) || { beda: false };
+        if (JSON.stringify(peta.get(k)) !== JSON.stringify(r)) g.beda = true;
+        ganda.set(k, g);
+      }
+      peta.set(k, r);                            // No DO sama dalam satu file: yang terakhir dipakai
     });
     const rows = Array.from(peta.values());
     if (!rows.length) throw new Error('File tidak berisi data.');
-    if (total > rows.length && !confirm(`Ada ${total - rows.length} baris dengan No DO ganda di dalam file. ` +
-      'Hanya baris terakhir untuk tiap No DO yang disimpan. Lanjutkan?')) throw new Error('Upload dibatalkan.');
+    const kembar = total - rows.length;
+    const beda = Array.from(ganda).filter(([, g]) => g.beda).map(([k]) => k);
+    if (beda.length) {
+      say('msgUp', '');
+      const ok = await tanya(`Ada ${beda.length} No DO yang muncul lebih dari sekali dengan isi BERBEDA ` +
+        `(contoh: ${beda.slice(0, 3).join(', ')}). Hanya baris terakhir untuk tiap No DO yang akan disimpan, ` +
+        'baris sebelumnya diabaikan. Lanjutkan?');
+      if (!ok) throw new Error('Upload dibatalkan. Periksa No DO ganda di file Anda terlebih dahulu.');
+    }
     const tot = { added: 0, upd: 0, same: 0, unk: 0, old: 0 }, size = 1000;
     $('prog').hidden = false; $('prog').max = rows.length; $('prog').value = 0;
     for (let i = 0; i < rows.length; i += size) {
@@ -173,7 +204,7 @@ $('btnUp').onclick = async () => {
       say('msgUp', `Menyimpan… ${Math.min(i + size, rows.length)} / ${rows.length}`);
     }
     await run('logUpload', { fileName: f.name, ...tot });
-    say('msgUp', `Selesai. ${tot.added} baris baru disimpan, ${tot.upd} diperbarui, ${tot.same} tidak berubah.` +
+    say('msgUp', `Selesai. ${tot.added} baris baru disimpan, ${tot.upd} diperbarui, ${tot.same} tidak berubah.` + (kembar ? `\n${kembar} baris kembar di dalam file dilewati (contoh kunci: ${Array.from(ganda.keys()).slice(0, 3).join(', ')}).` : '') +
       (tot.old ? `\n${tot.old} baris dilewati karena tanggalnya sebelum ${BATAS} (di luar masa simpan).` : '') +
       (tot.unk ? `\n${tot.unk} baris punya kode cabang yang belum ada di sheet "Cabang".` : ''), 'ok');
     $('file').value = ''; await loadInfo();
@@ -182,21 +213,22 @@ $('btnUp').onclick = async () => {
 };
 
 /* ---------- Download ---------- */
-$('btnDl').onclick = async () => {
+async function unduh(jenis) {
   const from = $('from').value, to = $('to').value;
   if (from && to && from > to) return say('msgDl', 'Tanggal awal tidak boleh setelah tanggal akhir.', 'err');
   const sel = selectedCodes();
-  $('btnDl').disabled = true; say('msgDl', 'Menyiapkan data…');
+  const tombol = [$('btnTAC'), $('btnTAX')];
+  tombol.forEach(b => b.disabled = true); say('msgDl', 'Menyiapkan data…');
   try {
     let start = 2, header = [], rows = [];
     while (start) {
-      const r = await run('getDataBlok', { kodes: sel, from, to, start, size: 5000 });
+      const r = await run('getDataBlok', { kodes: sel, from, to, jenis, start, size: 5000 });
       header = r.header; for (const x of r.rows) rows.push(x);
       start = r.next;
       say('msgDl', `Mengambil data… ${(start || r.last).toLocaleString('id-ID')} / ${r.last.toLocaleString('id-ID')} baris dipindai, ${rows.length.toLocaleString('id-ID')} cocok`);
     }
     const res = { header, rows };
-    if (!res.rows.length) throw new Error('Tidak ada data untuk cabang dan tanggal yang dipilih.');
+    if (!res.rows.length) throw new Error(jenis === 'TAC' ? 'Tidak ada data leasing (non tunai) untuk cabang dan tanggal yang dipilih.' : 'Tidak ada data untuk cabang dan tanggal yang dipilih.');
     const base = Date.UTC(1899, 11, 30);
     const aoa = [res.header].concat(res.rows.map(r => {
       const m = String(r[0]).match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -206,13 +238,15 @@ $('btnDl').onclick = async () => {
     const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
     const blob = new Blob([XLSX.write(wb, { type: 'array', bookType: 'xlsx' })],
       { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-    const name = `Penjualan_${$('cab').value || 'SEMUA'}_${from || 'awal'}_${to || 'akhir'}.xlsx`;
+    const name = `${jenis}_${$('cab').value || 'SEMUA'}_${from || 'awal'}_${to || 'akhir'}.xlsx`;
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
     say('msgDl', `${res.rows.length} baris diunduh sebagai ${name}.`, 'ok');
   } catch (e) { say('msgDl', e.message, 'err'); }
-  $('btnDl').disabled = false;
-};
+  tombol.forEach(b => b.disabled = false);
+}
+$('btnTAC').onclick = () => unduh('TAC');
+$('btnTAX').onclick = () => unduh('TAX');
 
 if (PASS) loadInfo();
 </script>
